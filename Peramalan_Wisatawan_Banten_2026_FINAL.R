@@ -2,22 +2,30 @@
 # PERAMALAN JUMLAH PERJALANAN WISATAWAN NUSANTARA PROVINSI BANTEN 2026
 # Skrip final (mandiri, satu file)
 # ---------------------------------------------------------------------
-# Model terpilih : SARIMA(0,1,2)(1,0,1)[12] + drift pada log perjalanan
-# Pembanding     : SARIMAX Lebaran Exposure H+-10 (log) dan metode naif
-# Validasi       : rolling origin, titik awal Des 2024 - Nov 2025, target <= Des 2025
+# Model terpilih : tren linear + AR(1) + Lebaran H s.d. H+7 pada log perjalanan
+# Pembanding     : tren + AR(1), SARIMA(0,1,2)(1,0,1)[12] + drift, SARIMAX Lebaran
+#                  H+-10, naif, dan naif musiman
+# Validasi       : rolling origin, titik awal Des 2024 - Nov 2025, target <= Des 2025;
+#                  diperiksa ulang dengan titik awal Des 2023 - Nov 2024
 # Uji            : latih Jan 2021 - Des 2025, uji Jan - Sep 2026 (aktual tersedia)
 # Ramalan        : Jan - Des 2026 (12 bulan) beserta interval prediksi 80% dan 95%
 #
-# Pemilihan model lengkap (16 varian SARIMA/SARIMAX, dummy 2025, uji structural
-# break) ada di Analisis_Lanjutan_SARIMAX_Lebaran_Break_2026.R. Skrip ini hanya
-# menjalankan model final dan dua pembanding untuk presentasi.
-#
-# Cara pakai: buka di RStudio, sesuaikan folder_proyek bila perlu, lalu Source.
-# Waktu jalan +- 1 menit. Paket yang dibutuhkan: forecast, urca.
+# Cara pakai: Rscript Peramalan_Wisatawan_Banten_2026_FINAL.R dari folder proyek,
+# atau buka di RStudio lalu Source. Waktu jalan kurang dari 1 menit.
+# Paket yang dibutuhkan: forecast, urca.
 # =====================================================================
 
 # 0. KONFIGURASI -------------------------------------------------------
-folder_proyek <- "C:/2025 coding/Kuliah/Semester 5/Data Challage/presentasi new"
+# Folder proyek = folder yang memuat "data": folder kerja, atau folder skrip ini.
+cari_folder <- function() {
+  arg <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+  sumber <- unlist(lapply(sys.frames(), function(f) f$ofile))
+  calon <- c(".", dirname(c(arg, sumber)))
+  ada <- calon[dir.exists(file.path(calon, "data"))]
+  if (!length(ada)) stop("Folder 'data' tidak ditemukan. Atur folder kerja ke folder proyek.")
+  ada[1]
+}
+folder_proyek <- cari_folder()
 data_dir <- file.path(folder_proyek, "data")
 output_dir <- file.path(folder_proyek, "hasil_final_2026")
 grafik_dir <- file.path(output_dir, "grafik_slide")
@@ -36,7 +44,10 @@ nama_total <- "Provinsi Banten"
 akhir_latih <- as.Date("2025-12-01")
 awal_rolling <- as.Date("2024-12-01") # orde SARIMA dibekukan dengan data s.d. Des 2024
 horizon <- 12L
-jendela_lebaran <- 10 # H-10 s.d. H+10
+awal_cek <- as.Date("2023-12-01") # titik awal pertama untuk pemeriksaan ulang validasi
+# Jendela Lebaran (hari terhadap 1 Syawal).
+jendela_h7 <- c(0, 7)     # H s.d. H+7, dipakai model terpilih
+jendela_h10 <- c(-10, 10) # H-10 s.d. H+10, dipakai SARIMAX pembanding
 
 # Tanggal 1 Syawal menurut sidang isbat pemerintah (sumber: laporan penelitian).
 idulfitri <- as.Date(c("2021-05-13", "2022-05-02", "2023-04-22",
@@ -94,6 +105,7 @@ print(anomali, row.names = FALSE)
 # Kab Pandeglang Juli 2025 tercatat 307 (diduga salah satuan). CSV tidak diubah.
 # Seri model memakai total provinsi BPS sehingga tidak terpengaruh. Nilai
 # rekonsiliasi (total - 7 wilayah lain) hanya dipakai untuk grafik kontribusi wilayah.
+stopifnot(nrow(anomali) == 1, anomali$tanggal == as.Date("2025-07-01"))
 data_wilayah <- data_long
 for (i in seq_len(nrow(anomali))) {
   t <- anomali$tanggal[i]
@@ -105,6 +117,7 @@ N <- nrow(prov)
 y <- ts(prov$perjalanan, start = c(2021, 1), frequency = 12)
 k_latih <- match(akhir_latih, prov$tanggal)
 k_rolling <- match(awal_rolling, prov$tanggal)
+k_cek <- match(awal_cek, prov$tanggal)
 stopifnot(identical(prov$tanggal, seq(as.Date("2021-01-01"), by = "month", length.out = N)),
           k_latih == 60L)
 cat("Data provinsi:", format(prov$tanggal[1], "%b %Y"), "-",
@@ -145,31 +158,50 @@ kontribusi <- kontribusi[order(-kontribusi$kenaikan), ]
 simpan_csv(kontribusi, "03_kontribusi_wilayah_2025.csv")
 
 # 3. LEBARAN EXPOSURE ---------------------------------------------------------------
-# Banyak hari dalam bulan yang termasuk jendela H-10 s.d. H+10 di sekitar 1 Syawal.
+# Banyak hari dalam bulan yang termasuk jendela di sekitar 1 Syawal.
 bulan_kal <- seq(as.Date("2021-01-01"), as.Date("2026-12-01"), by = "month")
-hari_lebaran <- do.call(c, lapply(idulfitri, function(t) {
-  seq(t - jendela_lebaran, t + jendela_lebaran, by = "day")
-}))
-lebaran <- sapply(seq_along(bulan_kal), function(i) {
-  akhir <- seq(bulan_kal[i], by = "month", length.out = 2)[2]
-  sum(hari_lebaran >= bulan_kal[i] & hari_lebaran < akhir)
-})
-stopifnot(sum(lebaran) == length(idulfitri) * (2 * jendela_lebaran + 1))
+hitung_exposure <- function(jendela) {
+  hari <- do.call(c, lapply(idulfitri, function(t) {
+    seq(t + jendela[1], t + jendela[2], by = "day")
+  }))
+  n <- sapply(seq_along(bulan_kal), function(i) {
+    akhir <- seq(bulan_kal[i], by = "month", length.out = 2)[2]
+    sum(hari >= bulan_kal[i] & hari < akhir)
+  })
+  stopifnot(sum(n) == length(idulfitri) * (diff(jendela) + 1))
+  n
+}
+lebaran_h7 <- hitung_exposure(jendela_h7)
+lebaran_h10 <- hitung_exposure(jendela_h10)
 # Untuk penanda grafik: bulan yang memuat sebagian besar pekan sesudah Idulfitri (H s.d. H+7).
 bulan_lebaran <- as.Date(format(idulfitri + 3, "%Y-%m-01"))
 
 # Tabel exposure: hanya bulan yang terkena jendela Lebaran.
-# Contoh: Lebaran 2025 (31 Mar) terbagi 11 hari di Maret dan 10 hari di April,
-# sedangkan Lebaran 2026 (21 Mar) penuh 21 hari di Maret.
-tabel_exposure <- data.frame(tanggal = bulan_kal, hari_exposure = lebaran,
+# Contoh: Lebaran 2025 (31 Mar). Jendela H+-10 terbagi 11 hari di Maret dan 10 hari di
+# April, padahal lonjakan hanya terjadi di April. Jendela H s.d. H+7 menempatkan
+# 7 dari 8 harinya di April.
+tabel_exposure <- data.frame(tanggal = bulan_kal, hari_h7 = lebaran_h7, hari_h10 = lebaran_h10,
                              penanda_grafik = bulan_kal %in% bulan_lebaran)
 tabel_exposure$perjalanan <- prov$perjalanan[match(bulan_kal, prov$tanggal)]
-tabel_exposure <- subset(tabel_exposure, hari_exposure > 0)
+tabel_exposure <- subset(tabel_exposure, hari_h10 > 0)
 simpan_csv(tabel_exposure, "14_lebaran_exposure.csv")
-cat("\n=== LEBARAN EXPOSURE (hari H-10 s.d. H+10 per bulan) ===\n")
+cat("\n=== LEBARAN EXPOSURE (jumlah hari per bulan) ===\n")
 print(tabel_exposure, row.names = FALSE)
 
-# 3b. UJI STASIONERITAS (DASAR PEMILIHAN d = 1, D = 0) -------------------------------
+# Apakah bulan Lebaran memang lebih tinggi daripada bulan di sekitarnya?
+efek_lebaran <- do.call(rbind, lapply(match(bulan_lebaran, prov$tanggal), function(k) {
+  setahun <- prov$perjalanan[prov$tahun == prov$tahun[k]]
+  data.frame(bulan_lebaran = prov$tanggal[k], perjalanan = prov$perjalanan[k],
+             rata_bulan_sebelum_sesudah = mean(prov$perjalanan[c(k - 1, k + 1)]),
+             selisih_persen = persen(prov$perjalanan[k], mean(prov$perjalanan[c(k - 1, k + 1)])),
+             peringkat_dalam_tahun = sum(setahun > prov$perjalanan[k]) + 1,
+             bulan_tersedia = length(setahun))
+}))
+simpan_csv(efek_lebaran, "15_bulan_lebaran_vs_sekitar.csv")
+cat("\n=== BULAN LEBARAN VS BULAN SEBELUM DAN SESUDAH ===\n")
+print(efek_lebaran, row.names = FALSE, digits = 4)
+
+# 3b. UJI STASIONERITAS DAN PEMERIKSAAN DIFFERENCING ----------------------------------
 # Diuji pada log perjalanan data latih (Jan 2021 - Des 2025), sama dengan seri model.
 if (!requireNamespace("urca", quietly = TRUE)) {
   stop("Paket urca belum tersedia. Jalankan install.packages('urca').")
@@ -207,31 +239,55 @@ simpan_csv(jumlah_diff, "13_jumlah_differencing.csv")
 cat("\n=== UJI STASIONERITAS (log, data latih) ===\n")
 print(uji_stasioner, row.names = FALSE, digits = 4)
 print(jumlah_diff, row.names = FALSE)
-# Catatan: tanpa tren, level tidak stasioner dan stasioner setelah 1 kali differencing
-# (d = 1); nsdiffs = 0 (D = 0). Dengan tren linear, seri tampak stasioner di sekitar
-# tren; d = 1 + drift tetap dipakai karena tidak memaksa tren deterministik.
+# Tanpa tren, level tidak stasioner. Dengan tren linear, ADF dan KPSS sama-sama
+# menyimpulkan stasioner, jadi seri ini stasioner di sekitar tren dan tidak perlu
+# differencing. Buktinya: pada model d = 1, akar MA menempel di lingkaran satuan
+# (ma1 + ma2 = -1), tanda differencing berlebih.
+cek_diff <- do.call(rbind, lapply(list(c(0, 1, 1), c(0, 1, 2)), function(o) {
+  musim <- if (o[3] == 2) c(1, 0, 1) else c(0, 0, 0)
+  f <- forecast::Arima(z_latih, order = o, seasonal = musim, include.drift = TRUE)
+  ma <- coef(f)[grep("^ma", names(coef(f)))]
+  data.frame(model = if (o[3] == 2) "SARIMA(0,1,2)(1,0,1)[12] + drift" else "ARIMA(0,1,1) + drift",
+             jumlah_koefisien_ma = sum(ma), modulus_akar_ma_terkecil = min(Mod(polyroot(c(1, ma)))))
+}))
+simpan_csv(cek_diff, "16_cek_differencing_berlebih.csv")
+cat("\n=== CEK DIFFERENCING BERLEBIH (modulus 1 = akar satuan) ===\n")
+print(cek_diff, row.names = FALSE, digits = 5)
 
 # 4. MODEL ---------------------------------------------------------------------------
 label_model <- c(
+  Tren_Lebaran = "Tren + AR(1) + Lebaran H s.d. H+7 (log)",
+  Tren = "Tren + AR(1) (log)",
   SARIMA_log = "SARIMA(0,1,2)(1,0,1)[12] + drift (log)",
   SARIMAX_Lebaran = "SARIMAX Lebaran H\u00b110 (log)",
-  Naif = "Naif"
+  Naif = "Naif",
+  Naif_Musiman = "Naif musiman"
 )
-ramal <- function(model, y_latih, h) {
+# Dengan d = 0, include.drift pada forecast::Arima berarti tren linear.
+spesifikasi <- list(
+  Tren_Lebaran = list(order = c(1, 0, 0), seasonal = c(0, 0, 0), lebaran = lebaran_h7),
+  Tren = list(order = c(1, 0, 0), seasonal = c(0, 0, 0), lebaran = NULL),
+  SARIMA_log = list(order = c(0, 1, 2), seasonal = c(1, 0, 1), lebaran = NULL),
+  SARIMAX_Lebaran = list(order = c(0, 1, 2), seasonal = c(1, 0, 1), lebaran = lebaran_h10)
+)
+ramal <- function(model, y_latih, h, spek = spesifikasi[[model]]) {
   k <- length(y_latih)
   lv <- c(80, 95)
   if (model == "Naif") {
     fc <- forecast::naive(y_latih, h = h, level = lv)
     fit <- NULL
+  } else if (model == "Naif_Musiman") {
+    fc <- forecast::snaive(y_latih, h = h, level = lv)
+    fit <- NULL
   } else {
-    argumen <- list(y = y_latih, order = c(0, 1, 2), include.constant = TRUE, lambda = 0,
-                    seasonal = list(order = c(1, 0, 1), period = 12))
-    if (model == "SARIMAX_Lebaran") argumen$xreg <- cbind(lebaran = lebaran[seq_len(k)])
+    argumen <- list(y = y_latih, order = spek$order, include.drift = TRUE, lambda = 0,
+                    seasonal = list(order = spek$seasonal, period = 12))
+    if (!is.null(spek$lebaran)) argumen$xreg <- cbind(lebaran = spek$lebaran[seq_len(k)])
     # do.call menyimpan nilai (bukan nama variabel) di call; dibutuhkan predict.Arima.
     fit <- tryCatch(do.call(forecast::Arima, argumen),
                     error = function(e) do.call(forecast::Arima, c(argumen, method = "ML")))
-    fc <- if (model == "SARIMAX_Lebaran") {
-      forecast::forecast(fit, xreg = cbind(lebaran = lebaran[k + seq_len(h)]), level = lv)
+    fc <- if (!is.null(spek$lebaran)) {
+      forecast::forecast(fit, xreg = cbind(lebaran = spek$lebaran[k + seq_len(h)]), level = lv)
     } else forecast::forecast(fit, h = h, level = lv)
   }
   list(fit = fit, fc = fc,
@@ -248,32 +304,68 @@ metrik <- function(aktual, prediksi, skala) {
 skala_mase <- function(y_latih) mean(abs(diff(as.numeric(y_latih), lag = 12)))
 
 # 5. VALIDASI ROLLING ORIGIN (DASAR PEMILIHAN MODEL) -------------------------------------
-asal <- k_rolling:(k_latih - 1L)
-rolling <- do.call(rbind, lapply(asal, function(k) {
-  y_latih <- window(y, end = time(y)[k])
-  h <- min(horizon, k_latih - k) # target tidak melewati Des 2025
-  do.call(rbind, lapply(names(label_model), function(m) {
-    r <- suppressWarnings(ramal(m, y_latih, h))
-    data.frame(model = m, asal = prov$tanggal[k], h = seq_len(h),
-               target = prov$tanggal[k + seq_len(h)],
-               aktual = as.numeric(y[k + seq_len(h)]), prediksi = r$hasil$prediksi,
-               skala = skala_mase(y_latih))
+# Target tidak pernah melewati Des 2025, sehingga data uji 2026 tidak ikut memilih model.
+jalankan_rolling <- function(asal, model = names(label_model), spek = spesifikasi) {
+  do.call(rbind, lapply(asal, function(k) {
+    y_latih <- window(y, end = time(y)[k])
+    h <- min(horizon, k_latih - k)
+    do.call(rbind, lapply(model, function(m) {
+      r <- suppressWarnings(ramal(m, y_latih, h, spek[[m]]))
+      data.frame(model = m, asal = prov$tanggal[k], h = seq_len(h),
+                 target = prov$tanggal[k + seq_len(h)],
+                 aktual = as.numeric(y[k + seq_len(h)]), prediksi = r$hasil$prediksi,
+                 skala = skala_mase(y_latih))
+    }))
   }))
-}))
+}
+ringkas_rolling <- function(rolling) {
+  hasil <- do.call(rbind, lapply(names(label_model), function(m) {
+    d <- rolling[rolling$model == m, ]
+    e <- d$aktual - d$prediksi
+    data.frame(model = label_model[[m]], kode = m, n_ramalan = nrow(d),
+               MAE = mean(abs(e)), RMSE = sqrt(mean(e^2)),
+               MAPE = 100 * mean(abs(e / d$aktual)), MASE = mean(abs(e) / d$skala))
+  }))
+  hasil[order(hasil$MASE), ]
+}
+asal <- k_rolling:(k_latih - 1L)
+rolling <- jalankan_rolling(asal)
 simpan_csv(rolling, "04_rolling_origin_detail.csv")
-tabel_rolling <- do.call(rbind, lapply(names(label_model), function(m) {
-  d <- rolling[rolling$model == m, ]
-  e <- d$aktual - d$prediksi
-  data.frame(model = label_model[[m]], kode = m, n_ramalan = nrow(d),
-             MAE = mean(abs(e)), RMSE = sqrt(mean(e^2)),
-             MAPE = 100 * mean(abs(e / d$aktual)), MASE = mean(abs(e) / d$skala))
-}))
-tabel_rolling <- tabel_rolling[order(tabel_rolling$MASE), ]
+tabel_rolling <- ringkas_rolling(rolling)
 model_terbaik <- tabel_rolling$kode[1]
 simpan_csv(tabel_rolling, "05_evaluasi_rolling_origin.csv")
 cat("\n=== VALIDASI ROLLING ORIGIN (", length(asal), "titik awal ) ===\n")
 print(tabel_rolling, row.names = FALSE, digits = 4)
 cat("Model terbaik:", label_model[[model_terbaik]], "\n")
+
+# Pemeriksaan ulang: titik awal satu tahun lebih awal. Periode ini memuat lompatan
+# Des 2024 - Jan 2025, sehingga galat semua model lebih besar.
+asal_cek <- k_cek:(k_rolling - 1L)
+tabel_cek <- ringkas_rolling(jalankan_rolling(asal_cek))
+simpan_csv(tabel_cek, "05b_evaluasi_rolling_origin_2024.csv")
+cat("\n=== PEMERIKSAAN ULANG (titik awal Des 2023 - Nov 2024) ===\n")
+print(tabel_cek, row.names = FALSE, digits = 4)
+
+# Apakah hasil bergantung pada pilihan jendela Lebaran?
+sensitivitas <- do.call(rbind, lapply(
+  list(c(-10, 10), c(-10, 0), c(-7, 7), c(-3, 3), c(0, 3), c(0, 7), c(0, 10), c(0, 14)),
+  function(j) {
+    spek <- spesifikasi["Tren_Lebaran"]
+    spek$Tren_Lebaran$lebaran <- hitung_exposure(j)
+    f <- ramal("Tren_Lebaran", window(y, end = time(y)[k_latih]), 1, spek$Tren_Lebaran)$fit
+    mase <- function(a) {
+      d <- jalankan_rolling(a, "Tren_Lebaran", spek)
+      mean(abs(d$aktual - d$prediksi) / d$skala)
+    }
+    b <- coef(f)[["lebaran"]]
+    z <- b / sqrt(f$var.coef["lebaran", "lebaran"])
+    data.frame(jendela = sprintf("H%+d s.d. H%+d", j[1], j[2]), koefisien_per_hari = b, z = z,
+               p = 2 * pnorm(-abs(z)), AICc = f$aicc, MASE_validasi = mase(asal),
+               MASE_cek_2024 = mase(asal_cek))
+  }))
+simpan_csv(sensitivitas, "17_sensitivitas_jendela_lebaran.csv")
+cat("\n=== SENSITIVITAS JENDELA LEBARAN ===\n")
+print(sensitivitas, row.names = FALSE, digits = 3)
 
 # 6. UJI JAN - SEP 2026 DAN RAMALAN JAN - DES 2026 -----------------------------------------
 y_latih <- window(y, end = time(y)[k_latih])
@@ -301,7 +393,7 @@ ramalan$dalam_interval_95 <- ramalan$aktual >= ramalan$bawah_95 & ramalan$aktual
 simpan_csv(ramalan, "07_ramalan_2026_model_terbaik.csv")
 semua_ramalan <- data.frame(tanggal = bulan_ramal, aktual = aktual_2026,
                             sapply(hasil, function(r) round(r$hasil$prediksi)))
-simpan_csv(semua_ramalan, "08_ramalan_2026_tiga_model.csv")
+simpan_csv(semua_ramalan, "08_ramalan_2026_semua_model.csv")
 cat("\n=== RAMALAN 2026:", label_model[[model_terbaik]], "===\n")
 print(ramalan[, -1], row.names = FALSE)
 cat("Total ramalan 2026:", sum(ramalan$prediksi), "\n")
@@ -312,10 +404,11 @@ tabel_koef <- function(fit) {
   data.frame(parameter = names(coef(fit)), estimasi = coef(fit), galat_baku = se,
              z = coef(fit) / se, p = 2 * pnorm(-abs(coef(fit) / se)), row.names = NULL)
 }
-# AICc, BIC, dan uji Ljung-Box residual (lag 24; fitdf = 4 parameter ARMA).
+# AICc, BIC, dan uji Ljung-Box residual (lag 24; fitdf = banyak parameter ARMA).
+# AICc hanya sebanding antarmodel dengan differencing yang sama.
 tabel_diagnostik <- function(fit) {
-  lb <- Box.test(residuals(fit), lag = 24, type = "Ljung-Box", fitdf = 4)
-  data.frame(AICc = fit$aicc, BIC = fit$bic,
+  lb <- Box.test(residuals(fit), lag = 24, type = "Ljung-Box", fitdf = sum(fit$arma[1:4]))
+  data.frame(d = fit$arma[6], AICc = fit$aicc, BIC = fit$bic,
              ljung_box_lag24 = unname(lb$statistic), p_ljung_box = lb$p.value)
 }
 
@@ -331,16 +424,28 @@ if (!is.null(fit_terbaik)) {
   print(diagnostik, row.names = FALSE, digits = 4)
 }
 
-# Koefisien SARIMAX Lebaran: menunjukkan besar dan signifikansi efek Lebaran.
 # Koefisien 'lebaran' = perubahan log perjalanan per 1 hari exposure.
-fit_sarimax <- hasil$SARIMAX_Lebaran$fit
-koef_sarimax <- tabel_koef(fit_sarimax)
-diagnostik_sarimax <- tabel_diagnostik(fit_sarimax)
-simpan_csv(koef_sarimax, "09b_koefisien_sarimax_lebaran.csv")
-simpan_csv(diagnostik_sarimax, "10b_diagnostik_sarimax_lebaran.csv")
-cat("\n=== KOEFISIEN DAN DIAGNOSTIK SARIMAX LEBARAN ===\n")
-print(koef_sarimax, row.names = FALSE, digits = 4)
-print(diagnostik_sarimax, row.names = FALSE, digits = 4)
+if ("lebaran" %in% names(coef(fit_terbaik))) {
+  b <- coef(fit_terbaik)[["lebaran"]]
+  sb <- sqrt(fit_terbaik$var.coef["lebaran", "lebaran"])
+  n_hari <- diff(jendela_h7) + 1
+  ef <- 100 * (exp(n_hari * (b + c(0, -1, 1) * qnorm(0.975) * sb)) - 1)
+  cat(sprintf("Efek satu Lebaran penuh (%d hari): +%.1f%% (IK 95%%: %.1f%% - %.1f%%)\n",
+              n_hari, ef[1], ef[2], ef[3]))
+}
+
+# Model ARIMA pembanding.
+pembanding <- setdiff(names(spesifikasi), model_terbaik)
+gabung <- function(f) do.call(rbind, lapply(pembanding, function(m) {
+  data.frame(model = label_model[[m]], f(hasil[[m]]$fit))
+}))
+koef_pembanding <- gabung(tabel_koef)
+diagnostik_pembanding <- gabung(tabel_diagnostik)
+simpan_csv(koef_pembanding, "09b_koefisien_pembanding.csv")
+simpan_csv(diagnostik_pembanding, "10b_diagnostik_pembanding.csv")
+cat("\n=== KOEFISIEN DAN DIAGNOSTIK PEMBANDING ===\n")
+print(koef_pembanding, row.names = FALSE, digits = 4)
+print(diagnostik_pembanding, row.names = FALSE, digits = 4)
 
 # Pembaruan: latih ulang dengan seluruh data (s.d. bulan terakhir), ramal sisa 2026.
 h_sisa <- 12L - as.integer(format(prov$tanggal[N], "%m"))
@@ -353,6 +458,19 @@ if (h_sisa > 0) {
   print(pembaruan, row.names = FALSE)
   total_pembaruan <- sum(aktual_2026[ada]) + sum(pembaruan$prediksi)
   cat("Total 2026 versi pembaruan (aktual Jan - Sep + ramalan sisa):", total_pembaruan, "\n")
+  # Interval total: jumlah batas bulanan bukan interval total, jadi dihitung lewat simulasi.
+  set.seed(2026)
+  x_sisa <- spesifikasi[[model_terbaik]]$lebaran
+  if (!is.null(x_sisa)) x_sisa <- cbind(lebaran = x_sisa[N + seq_len(h_sisa)])
+  sim <- replicate(5000, sum(simulate(baru$fit, nsim = h_sisa, xreg = x_sisa, future = TRUE)))
+  q <- sum(aktual_2026[ada]) + quantile(sim, c(0.1, 0.9, 0.025, 0.975), names = FALSE)
+  total_2026 <- data.frame(aktual_berjalan = sum(aktual_2026[ada]), ramalan_sisa = sum(pembaruan$prediksi),
+                           total = total_pembaruan, bawah_80 = round(q[1]), atas_80 = round(q[2]),
+                           bawah_95 = round(q[3]), atas_95 = round(q[4]),
+                           pertumbuhan_persen = persen(total_pembaruan, sum(y25)),
+                           tumbuh_bawah_95 = persen(q[3], sum(y25)), tumbuh_atas_95 = persen(q[4], sum(y25)))
+  simpan_csv(total_2026, "18_total_2026.csv")
+  print(total_2026, row.names = FALSE, digits = 4)
 }
 
 # 7. GRAFIK UNTUK SLIDE (PNG 16:9, siap tempel di Canva) ---------------------------------
@@ -414,41 +532,44 @@ plot(1:12, type = "n", xlim = c(1, 12.6), ylim = rentang, axes = FALSE, xlab = "
      ylab = "Juta perjalanan")
 sumbu_juta(rentang)
 axis(1, at = 1:12, labels = bln, col = NA, col.ticks = NA)
-posisi_label <- numeric(0)
 for (i in seq_along(tahun_g3)) {
   s <- prov[prov$tahun == tahun_g3[i], ]
   lines(s$bulan, s$perjalanan, lwd = 2.5, col = warna_g3[i])
   idx <- which(s$tanggal %in% bulan_lebaran)
   points(s$bulan[idx], s$perjalanan[idx], pch = 21, cex = 1.8, bg = warna[["emas"]], col = "white")
-  # Label tahun lengkap ada di kanan (Des); geser bila terlalu dekat dengan label lain.
-  y_lab <- tail(s$perjalanan, 1)
-  if (nrow(s) == 12) {
-    jarak_min <- 0.05 * diff(rentang)
-    while (any(abs(posisi_label - y_lab) < jarak_min)) y_lab <- y_lab - jarak_min
-    posisi_label <- c(posisi_label, y_lab)
-  }
-  text(max(s$bulan) + 0.15, y_lab, tahun_g3[i], col = warna_g3[i], font = 2, adj = 0, cex = 0.9)
 }
+# Label tahun di ujung garis, dari nilai tertinggi; digeser turun bila terlalu rapat.
+ujung <- do.call(rbind, lapply(seq_along(tahun_g3), function(i) {
+  s <- prov[prov$tahun == tahun_g3[i], ]
+  data.frame(x = max(s$bulan), y = tail(s$perjalanan, 1), i = i)
+}))
+ujung <- ujung[order(-ujung$y), ]
+for (j in seq_len(nrow(ujung))[-1]) {
+  atas <- which(ujung$x[seq_len(j - 1)] == ujung$x[j])
+  if (length(atas)) ujung$y[j] <- min(ujung$y[j], ujung$y[max(atas)] - 0.06 * diff(rentang))
+}
+text(ujung$x + 0.15, ujung$y, tahun_g3[ujung$i], col = warna_g3[ujung$i], font = 2, adj = 0, cex = 0.9)
 legend("topright", "Bulan Lebaran (pekan sesudah Idulfitri)", pch = 21, pt.bg = warna[["emas"]],
        col = "white", pt.cex = 1.8, bty = "n", cex = 0.9)
 dev.off()
 
-# G4. Uji Jan - Sep 2026: aktual vs tiga model.
+# G4. Uji Jan - Sep 2026: aktual vs tiga model (yang lain ada di tabel 06).
 mulai_png("G4_uji_2026_tiga_model.png")
-warna_model <- c(SARIMA_log = warna[["merah"]], SARIMAX_Lebaran = warna[["hijau"]], Naif = warna[["abu"]])
-lty_model <- c(SARIMA_log = 1, SARIMAX_Lebaran = 2, Naif = 3)
-rentang <- range(c(aktual_2026, sapply(hasil, function(r) r$hasil$prediksi)), na.rm = TRUE)
+model_g4 <- c("Tren_Lebaran", "SARIMA_log", "Naif")
+warna_model <- c(Tren_Lebaran = warna[["merah"]], SARIMA_log = warna[["hijau"]], Naif = warna[["abu"]])
+lty_model <- c(Tren_Lebaran = 1, SARIMA_log = 2, Naif = 3)
+rentang <- range(c(aktual_2026, sapply(hasil[model_g4], function(r) r$hasil$prediksi)), na.rm = TRUE)
 rentang[2] <- rentang[2] + 0.3 * diff(rentang) # ruang legenda di atas data
 plot(1:12, type = "n", ylim = rentang, axes = FALSE, xlab = "", ylab = "Juta perjalanan")
 sumbu_juta(rentang)
 axis(1, at = 1:12, labels = bln, col = NA, col.ticks = NA)
 rect(9.5, rentang[1] - 1e6, 12.5, rentang[2] + 1e6, col = "#F4F4F4", border = NA)
 text(11, rentang[1], "aktual belum tersedia", col = "#8C8C8C", cex = 0.8)
-for (m in names(label_model)) {
+for (m in model_g4) {
   lines(1:12, hasil[[m]]$hasil$prediksi, lwd = 2.5, col = warna_model[[m]], lty = lty_model[[m]])
 }
 points(which(ada), aktual_2026[ada], pch = 19, cex = 1.4, col = warna[["navy"]])
-legend("topright", c("Aktual", label_model), pch = c(19, NA, NA, NA), lwd = c(NA, 2.5, 2.5, 2.5),
+legend("topright", c("Aktual", label_model[model_g4]), pch = c(19, NA, NA, NA), lwd = c(NA, 2.5, 2.5, 2.5),
        lty = c(NA, lty_model), col = c(warna[["navy"]], warna_model), bty = "n", cex = 0.85,
        seg.len = 2.5)
 dev.off()
@@ -499,11 +620,14 @@ if (!is.null(fit_terbaik)) {
   dev.off()
 }
 
-# G7. Hasil differencing: log level vs differencing 1 kali, beserta ACF masing-masing.
+# G7. Dua cara membuat seri stasioner: mengeluarkan tren vs differencing 1 kali.
 mulai_png("G7_differencing.png", w = 1800, h = 1100)
 par(mfrow = c(2, 2), mar = c(3.4, 4.4, 2.4, 1))
 t_latih <- prov$tanggal[seq_len(k_latih)]
 dz_latih <- diff(z_latih)
+waktu <- seq_along(z_latih)
+garis_tren <- fitted(lm(as.numeric(z_latih) ~ waktu))
+sisa_tren <- as.numeric(z_latih) - garis_tren
 ringkas_uji <- function(ket) {
   u <- uji_stasioner[uji_stasioner$seri == ket, ]
   sprintf("ADF %s  |  KPSS %s", format(round(u$statistik[1], 2), decimal.mark = ","),
@@ -527,11 +651,13 @@ panel_acf <- function(nilai, judul) {
   abline(h = c(-batas, batas), lty = 2, col = warna[["merah"]])
   abline(h = 0, col = "#8C8C8C")
 }
-panel_seri(t_latih, as.numeric(z_latih), "Sebelum: log perjalanan (tidak stasioner)", "ln(perjalanan)")
-panel_seri(t_latih[-1], as.numeric(dz_latih), "Sesudah: differencing 1 kali (stasioner)",
-           "Δ ln(perjalanan)", garis_nol = TRUE)
-panel_acf(as.numeric(z_latih), paste("ACF turun lambat  |", ringkas_uji("log level, tanpa tren")))
-panel_acf(as.numeric(dz_latih), paste("ACF cepat hilang  |", ringkas_uji("log, differencing 1 kali")))
+panel_seri(t_latih, as.numeric(z_latih), "Log perjalanan dan tren linear", "ln(perjalanan)")
+lines(t_latih, garis_tren, lty = 2, lwd = 2, col = warna[["merah"]])
+panel_seri(t_latih[-1], as.numeric(dz_latih), "Differencing 1 kali", "\u0394 ln(perjalanan)",
+           garis_nol = TRUE)
+panel_acf(sisa_tren, paste("ACF sesudah tren dikeluarkan  |", ringkas_uji("log level, dengan tren")))
+panel_acf(as.numeric(dz_latih), paste("ACF lag 1 negatif: differencing berlebih  |",
+                                      ringkas_uji("log, differencing 1 kali")))
 dev.off()
 
 writeLines(capture.output(sessionInfo()), file.path(output_dir, "sesi_R.txt"))
