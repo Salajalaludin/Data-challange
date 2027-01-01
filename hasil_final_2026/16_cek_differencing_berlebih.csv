@@ -1,0 +1,3 @@
+"model","jumlah_koefisien_ma","modulus_akar_ma_terkecil"
+"ARIMA(0,1,1) + drift",-0.999999587067725,1.00000041293245
+"SARIMA(0,1,2)(1,0,1)[12] + drift",-0.999999884829537,1.00000008679627
